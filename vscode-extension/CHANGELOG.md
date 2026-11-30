@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.3 (2026-11-30)
+
+- Run as a local UI extension (`extensionKind: ["ui"]`) so `VSCodeVim` is detected in WSL, SSH, and other remote workspaces.
+- Fix status bar hints being overwritten immediately by idle status updates.
+- Fix the `vscode-neovim` setup documentation link anchor.
+
 ## 0.1.2 (2026-11-23)
 
 - Prompt to install `VSCodeVim` if neither `VSCodeVim` nor `vscode-neovim` is installed.

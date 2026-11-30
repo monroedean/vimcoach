@@ -2,7 +2,7 @@
   "name": "vimcoach",
   "displayName": "VimCoach (for VSCodeVim)",
   "description": "Watches how you edit in VSCodeVim and shows you shorter Vim motions for what you just did.",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "publisher": "monroedean",
   "license": "MIT",
   "icon": "icon.png",
@@ -22,6 +22,9 @@
   "engines": {
     "vscode": "^1.85.0"
   },
+  "extensionKind": [
+    "ui"
+  ],
   "categories": [
     "Education",
     "Keymaps",
