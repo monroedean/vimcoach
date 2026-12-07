@@ -21,7 +21,7 @@ function M.show_hint(hint)
   local meta = catalog.get(hint.rule_id)
   local title = meta and meta.title or "Vim Tip"
   local saved_str = (hint.keys_saved and hint.keys_saved > 0)
-      and string.format(" (-%d keys)", hint.keys_saved)
+      and string.format(" (-%d key%s)", hint.keys_saved, hint.keys_saved == 1 and "" or "s")
     or ""
   local text = string.format(
     "[VimCoach · %s] %s → %s%s — %s",
