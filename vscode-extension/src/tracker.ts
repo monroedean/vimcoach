@@ -39,7 +39,8 @@ export interface DocumentChangeInput {
   languageId: string;
   changes: TextChangeEvent[];
   reason?: "undo" | "redo" | "other";
-  postLines: string[];
+  postLines?: string[];
+  postLineCount?: number;
   cursor?: Pos0;
   visibleTopRow?: number;
   visibleBotRow?: number;
@@ -51,7 +52,7 @@ export interface SelectionChangeInput {
   selection: SelectionLike;
   isMouse: boolean;
   cursorStyle?: number;
-  lines: string[];
+  lines?: string[];
   visibleTopRow?: number;
   visibleBotRow?: number;
 }
@@ -61,7 +62,7 @@ export interface ModeChangeInput {
   languageId: string;
   cursorStyle?: number;
   selection: SelectionLike;
-  lines: string[];
+  lines?: string[];
   visibleTopRow?: number;
   visibleBotRow?: number;
 }
@@ -83,7 +84,8 @@ interface NavEpisode {
   endCol: number;
   keys: string[];
   lastTsMs: number;
-  lines: string[];
+  lineSlice?: string[];
+  baseRow?: number;
   totalLines: number;
   winTop?: number;
   winBot?: number;
@@ -105,8 +107,6 @@ interface VisualSession {
   lastActiveCol: number;
   keys: string[];
   preNav: NavEpisode | null;
-  lines: string[];
-  totalLines: number;
   lastTsMs: number;
 }
 
@@ -197,15 +197,73 @@ function normalizeSelection1(
   return { sRow, sCol, eRow, eCol, anchorRow, anchorCol };
 }
 
+function countLineBreaks(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch === 13) {
+      count += 1;
+      if (i + 1 < text.length && text.charCodeAt(i + 1) === 10) {
+        i += 1;
+      }
+    } else if (ch === 10) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function applyTextChanges(lines: string[], changes: TextChangeEvent[]): void {
+  for (const change of changes) {
+    const startLine = Math.max(0, change.rangeStart.line);
+    const startChar = Math.max(0, change.rangeStart.character);
+    const endLine = Math.max(startLine, change.rangeEnd.line);
+    const endChar = Math.max(0, change.rangeEnd.character);
+
+    const prefix = (lines[startLine] ?? "").slice(0, startChar);
+    const suffix = (lines[endLine] ?? "").slice(endChar);
+
+    if (
+      startLine === endLine &&
+      startLine < lines.length &&
+      !change.text.includes("\n") &&
+      !change.text.includes("\r")
+    ) {
+      lines[startLine] = prefix + change.text + suffix;
+      continue;
+    }
+
+    const inserted = change.text.split(/\r\n|\r|\n/);
+    inserted[0] = prefix + inserted[0];
+    inserted[inserted.length - 1] = inserted[inserted.length - 1] + suffix;
+
+    const deleteCount = startLine < lines.length ? Math.min(endLine, lines.length - 1) - startLine + 1 : 0;
+
+    if (inserted.length <= 10000) {
+      lines.splice(startLine, deleteCount, ...inserted);
+    } else {
+      const insertAt = Math.min(startLine, lines.length);
+      const tail = lines.slice(insertAt + deleteCount);
+      lines.length = insertAt;
+      for (let i = 0; i < inserted.length; i++) {
+        lines.push(inserted[i]);
+      }
+      for (let i = 0; i < tail.length; i++) {
+        lines.push(tail[i]);
+      }
+    }
+  }
+}
+
 function isWholeLineDeletion(
   change: TextChangeEvent,
   preLines: string[],
-  postLines: string[]
+  postLineCount: number
 ): boolean {
   if (change.text !== "") {
     return false;
   }
-  const lineDelta = preLines.length - postLines.length;
+  const lineDelta = preLines.length - postLineCount;
   if (lineDelta === 1) {
     // Typical `dd`: deletes (r, 0)..(r+1, 0)
     if (
@@ -243,13 +301,13 @@ function isWholeLineDeletion(
 function classifyNormalDeletion(
   change: TextChangeEvent,
   preLines: string[],
-  postLines: string[]
+  postLineCount: number
 ): { cmd: string; praiseRule?: string; deletedText: string; deletedWord: string | null; wasLinewise: boolean } {
   const sRow = change.rangeStart.line + 1;
   const sCol = change.rangeStart.character + 1;
   const line = preLines[sRow - 1] ?? "";
 
-  if (isWholeLineDeletion(change, preLines, postLines)) {
+  if (isWholeLineDeletion(change, preLines, postLineCount)) {
     return {
       cmd: "dd",
       deletedText: line,
@@ -433,11 +491,54 @@ export class VSCodeVimTracker {
   public dispose(): void {
     this.stopNavTimer();
     this.stopRunTimer();
+    this.docLines.clear();
+  }
+
+  public hasDocument(docId: string): boolean {
+    return this.docLines.has(docId);
+  }
+
+  public getDocumentLineCount(docId: string): number | undefined {
+    return this.docLines.get(docId)?.length;
+  }
+
+  public syncDocumentLines(docId: string, lines: string[]): void {
+    this.docLines.set(docId, lines.slice());
+  }
+
+  public closeDocument(docId: string): void {
+    this.docLines.delete(docId);
+    if (this.nav?.docId === docId) {
+      this.stopNavTimer();
+      this.nav = null;
+    }
+    if (this.lastCompletedNav?.docId === docId) {
+      this.lastCompletedNav = null;
+    }
+    if (this.visual?.docId === docId) {
+      this.visual = null;
+    }
+    if (this.recentlyClearedVisual?.session.docId === docId) {
+      this.recentlyClearedVisual = null;
+    }
+    if (this.insert?.docId === docId) {
+      this.insert = null;
+    }
+    if (this.activeDocId === docId) {
+      this.stopRunTimer();
+      this.activeDocId = null;
+      this.lastPos = null;
+      this.lastDelete = null;
+      this.xRun = null;
+      this.lineOpRun = null;
+      this.strictLastKey = null;
+      this.strictRepeatCount = 0;
+    }
   }
 
   public setActiveDocument(
     docId: string,
-    lines: string[],
+    lines: string[] | undefined,
     selection: SelectionLike,
     cursorStyle?: number
   ): void {
@@ -452,14 +553,17 @@ export class VSCodeVimTracker {
       this.strictRepeatCount = 0;
     }
     this.activeDocId = docId;
-    this.docLines.set(docId, lines.slice());
+    if (lines !== undefined) {
+      this.docLines.set(docId, lines.slice());
+    }
+    const docLines = this.docLines.get(docId) ?? [];
     this.lastPos = { line: selection.activeLine, character: selection.activeChar };
     this.mode = detectVimMode(
       cursorStyle,
       selection,
       this.cursorStyles,
-      (r) => lines[r] ?? "",
-      lines.length,
+      (r) => docLines[r] ?? "",
+      docLines.length,
       "normal"
     );
   }
@@ -521,19 +625,31 @@ export class VSCodeVimTracker {
     }
   }
 
+  private captureNavContext(snapshot: NavEpisode): void {
+    if (snapshot.lineSlice) {
+      return;
+    }
+    const docLines = this.docLines.get(snapshot.docId);
+    if (!docLines) {
+      return;
+    }
+    const minR = Math.max(1, Math.min(snapshot.startRow, snapshot.endRow) - 2);
+    const maxR = Math.min(docLines.length, Math.max(snapshot.startRow, snapshot.endRow) + 2);
+    snapshot.lineSlice = docLines.slice(minR - 1, maxR);
+    snapshot.baseRow = minR;
+    snapshot.totalLines = docLines.length;
+  }
+
   private analyzeNavSnapshot(snapshot: NavEpisode): void {
     if (!snapshot || snapshot.analyzed || snapshot.keys.length < 2) {
       return;
     }
     snapshot.analyzed = true;
+    this.captureNavContext(snapshot);
 
     const now = this.nowMs();
     const jumpOrigin =
       this.lastJumpOrigin && now - this.lastJumpOrigin.tsMs <= 12000 ? this.lastJumpOrigin : null;
-
-    const minR = Math.max(1, Math.min(snapshot.startRow, snapshot.endRow) - 2);
-    const maxR = Math.min(snapshot.totalLines, Math.max(snapshot.startRow, snapshot.endRow) + 2);
-    const slice = snapshot.lines.slice(minR - 1, maxR);
 
     const candidates = analyzeNavigation(
       {
@@ -542,8 +658,8 @@ export class VSCodeVimTracker {
         endRow: snapshot.endRow,
         endCol: snapshot.endCol,
         keys: snapshot.keys,
-        lines: slice,
-        baseRow: minR,
+        lines: snapshot.lineSlice ?? [],
+        baseRow: snapshot.baseRow ?? 1,
         totalLines: snapshot.totalLines,
         winTop: snapshot.winTop,
         winBot: snapshot.winBot,
@@ -565,6 +681,9 @@ export class VSCodeVimTracker {
     const t = this.nowMs();
     nav.tsMs = t;
     nav.elapsedMs = Math.max(0, t - nav.lastTsMs);
+    if (nav.keys.length >= 2) {
+      this.captureNavContext(nav);
+    }
     this.lastCompletedNav = nav;
 
     if (!suppressEmit) {
@@ -706,15 +825,18 @@ export class VSCodeVimTracker {
     }
 
     this.activeDocId = input.docId;
-    this.docLines.set(input.docId, input.lines.slice());
+    if (input.lines !== undefined) {
+      this.docLines.set(input.docId, input.lines.slice());
+    }
+    const lines = this.docLines.get(input.docId) ?? [];
 
     const prevMode = this.mode;
     const nextMode = detectVimMode(
       input.cursorStyle,
       input.selection,
       this.cursorStyles,
-      (r) => input.lines[r] ?? "",
-      input.lines.length,
+      (r) => lines[r] ?? "",
+      lines.length,
       prevMode
     );
 
@@ -725,13 +847,13 @@ export class VSCodeVimTracker {
 
     const t = this.nowMs();
     const row = input.selection.activeLine + 1;
-    const line = input.lines[row - 1] ?? "";
+    const line = lines[row - 1] ?? "";
     const col = clampCol1(line, input.selection.activeChar);
 
     if (nextMode === "insert" && prevMode !== "insert") {
-      this.enterInsertMode(input.docId, input.lines, row, input.selection.activeChar, t);
+      this.enterInsertMode(input.docId, lines, row, input.selection.activeChar, t);
     } else if (prevMode === "insert" && nextMode !== "insert") {
-      this.leaveInsertMode(input.docId, input.lines, row, col, t);
+      this.leaveInsertMode(input.docId, lines, row, col, t);
     }
   }
 
@@ -754,7 +876,11 @@ export class VSCodeVimTracker {
 
     const prevNav =
       this.flushNav(true) ??
-      (this.lastCompletedNav && t - this.lastCompletedNav.tsMs <= 900 ? this.lastCompletedNav : null);
+      (this.lastCompletedNav &&
+      this.lastCompletedNav.docId === docId &&
+      t - this.lastCompletedNav.tsMs <= 900
+        ? this.lastCompletedNav
+        : null);
 
     const recentDel = this.lastDelete;
     const isAtomicChange = !!recentDel && t - recentDel.tsMs <= ATOMIC_CHANGE_WINDOW_MS;
@@ -970,7 +1096,10 @@ export class VSCodeVimTracker {
       return;
     }
 
-    this.docLines.set(input.docId, input.lines.slice());
+    if (input.lines !== undefined) {
+      this.docLines.set(input.docId, input.lines.slice());
+    }
+    const lines = this.docLines.get(input.docId) ?? [];
 
     const prevPos = this.lastPos;
     const curPos: Pos0 = {
@@ -993,8 +1122,8 @@ export class VSCodeVimTracker {
       input.cursorStyle,
       input.selection,
       this.cursorStyles,
-      (r) => input.lines[r] ?? "",
-      input.lines.length,
+      (r) => lines[r] ?? "",
+      lines.length,
       prevMode
     );
 
@@ -1003,7 +1132,7 @@ export class VSCodeVimTracker {
       if (nextMode === "insert" && prevMode !== "insert") {
         this.enterInsertMode(
           input.docId,
-          input.lines,
+          lines,
           curPos.line + 1,
           curPos.character,
           t
@@ -1011,10 +1140,10 @@ export class VSCodeVimTracker {
         return;
       }
       if (prevMode === "insert" && nextMode !== "insert") {
-        const line = input.lines[curPos.line] ?? "";
+        const line = lines[curPos.line] ?? "";
         this.leaveInsertMode(
           input.docId,
-          input.lines,
+          lines,
           curPos.line + 1,
           clampCol1(line, curPos.character),
           t
@@ -1047,7 +1176,7 @@ export class VSCodeVimTracker {
     }
 
     if (!input.selection.isEmpty && (this.mode === "visual" || this.mode === "visual-line")) {
-      this.handleVisualSelection(input, t);
+      this.handleVisualSelection(input, lines, t);
       return;
     }
 
@@ -1063,13 +1192,12 @@ export class VSCodeVimTracker {
     }
 
     if (this.mode === "normal" && prevPos) {
-      this.handleNormalMovement(input, prevPos, curPos, t);
+      this.handleNormalMovement(input, lines, prevPos, curPos, t);
     }
   }
 
-  private handleVisualSelection(input: SelectionChangeInput, t: number): void {
+  private handleVisualSelection(input: SelectionChangeInput, lines: string[], t: number): void {
     const sel = input.selection;
-    const lines = input.lines;
     const norm = normalizeSelection1(sel, lines);
     const isLinewise =
       this.mode === "visual-line" ||
@@ -1107,8 +1235,6 @@ export class VSCodeVimTracker {
         lastActiveCol: Math.max(1, sel.activeChar),
         keys,
         preNav: preNav && t - preNav.tsMs <= 2000 ? preNav : null,
-        lines: lines.slice(),
-        totalLines: lines.length,
         lastTsMs: t,
       };
       return;
@@ -1172,18 +1298,16 @@ export class VSCodeVimTracker {
     vs.eCol = norm.eCol;
     vs.lastActiveRow = activeRow;
     vs.lastActiveCol = activeCol;
-    vs.lines = lines.slice();
-    vs.totalLines = lines.length;
     vs.lastTsMs = t;
   }
 
   private handleNormalMovement(
     input: SelectionChangeInput,
+    lines: string[],
     prevPos: Pos0,
     curPos: Pos0,
     t: number
   ): void {
-    const lines = input.lines;
     const prevRow = prevPos.line + 1;
     const curRow = curPos.line + 1;
     const prevLine = lines[prevRow - 1] ?? "";
@@ -1311,7 +1435,6 @@ export class VSCodeVimTracker {
         endCol: curCol,
         keys: [navKey],
         lastTsMs: t,
-        lines: lines.slice(),
         totalLines: lines.length,
         winTop: input.visibleTopRow,
         winBot: input.visibleBotRow,
@@ -1324,7 +1447,6 @@ export class VSCodeVimTracker {
       this.nav.endRow = curRow;
       this.nav.endCol = curCol;
       this.nav.lastTsMs = t;
-      this.nav.lines = lines.slice();
       this.nav.totalLines = lines.length;
       this.nav.winTop = input.visibleTopRow;
       this.nav.winBot = input.visibleBotRow;
@@ -1334,46 +1456,67 @@ export class VSCodeVimTracker {
   }
 
   public onDocumentChanged(input: DocumentChangeInput): void {
-    const cfg = this.getConfig();
-    const preLines = this.docLines.get(input.docId) ?? input.postLines.slice();
-    this.docLines.set(input.docId, input.postLines.slice());
-
-    if (!cfg.enabled || this.isLanguageDisabled(input.languageId)) {
-      return;
-    }
     if (input.changes.length === 0) {
       return;
     }
-    if (input.reason === "undo" || input.reason === "redo") {
-      this.flushXRun();
-      this.flushLineOpRun();
-      this.visual = null;
+
+    const cachedLines = this.docLines.get(input.docId);
+    if (!cachedLines) {
+      if (input.postLines) {
+        this.docLines.set(input.docId, input.postLines.slice());
+      }
       return;
     }
 
-    const t = this.nowMs();
-    this.lastDocChangeTsMs = t;
-
-    const vis =
-      this.visual ??
-      (this.recentlyClearedVisual && t - this.recentlyClearedVisual.clearedAtMs <= 60
-        ? this.recentlyClearedVisual.session
-        : null);
-
-    if (vis && vis.docId === input.docId) {
-      this.visual = null;
-      this.recentlyClearedVisual = null;
-      this.handleVisualEdit(vis, input.changes, preLines, input.postLines, t);
-      return;
+    const preLines = cachedLines;
+    let postLineCount = input.postLineCount ?? input.postLines?.length;
+    if (postLineCount === undefined) {
+      let delta = 0;
+      for (const ch of input.changes) {
+        delta += countLineBreaks(ch.text) - (ch.rangeEnd.line - ch.rangeStart.line);
+      }
+      postLineCount = Math.max(1, preLines.length + delta);
     }
 
-    if (this.mode === "insert" && this.insert && this.insert.docId === input.docId) {
-      this.handleInsertEdit(input.changes, preLines, input.postLines, t);
-      return;
-    }
+    const cfg = this.getConfig();
+    try {
+      if (!cfg.enabled || this.isLanguageDisabled(input.languageId)) {
+        return;
+      }
+      if (input.reason === "undo" || input.reason === "redo") {
+        this.flushNav(true);
+        this.flushXRun();
+        this.flushLineOpRun();
+        this.visual = null;
+        return;
+      }
 
-    if (input.changes.length === 1) {
-      this.handleNormalEdit(input.changes[0], preLines, input.postLines, t);
+      const t = this.nowMs();
+      this.lastDocChangeTsMs = t;
+
+      const vis =
+        this.visual ??
+        (this.recentlyClearedVisual && t - this.recentlyClearedVisual.clearedAtMs <= 60
+          ? this.recentlyClearedVisual.session
+          : null);
+
+      if (vis && vis.docId === input.docId) {
+        this.visual = null;
+        this.recentlyClearedVisual = null;
+        this.handleVisualEdit(vis, input.changes, preLines, t);
+        return;
+      }
+
+      if (this.mode === "insert" && this.insert && this.insert.docId === input.docId) {
+        this.handleInsertEdit(input.changes, preLines, postLineCount, t);
+        return;
+      }
+
+      if (input.changes.length === 1) {
+        this.handleNormalEdit(input.changes[0], preLines, postLineCount, t);
+      }
+    } finally {
+      applyTextChanges(preLines, input.changes);
     }
   }
 
@@ -1381,7 +1524,6 @@ export class VSCodeVimTracker {
     vis: VisualSession,
     changes: TextChangeEvent[],
     preLines: string[],
-    postLines: string[],
     t: number
   ): void {
     let op: string | null = null;
@@ -1444,14 +1586,13 @@ export class VSCodeVimTracker {
       this.getConfig()
     );
     this.emit(cands);
-    void postLines;
     void t;
   }
 
   private handleInsertEdit(
     changes: TextChangeEvent[],
     preLines: string[],
-    postLines: string[],
+    postLineCount: number,
     t: number
   ): void {
     const ins = this.insert;
@@ -1472,7 +1613,7 @@ export class VSCodeVimTracker {
       const openedAbove = ch.rangeStart.character === 0 && ch.rangeStart.line === ins.beforeRow - 1;
       const openKey = openedAbove ? "O" : "o";
       ins.entryKey = openKey;
-      ins.beforeLineCount = postLines.length;
+      ins.beforeLineCount = postLineCount;
       ins.beforeRow = openKey === "o" ? ins.beforeRow + 1 : ins.beforeRow;
 
       const entryCands = analyzeInsertEntry(
@@ -1562,14 +1703,14 @@ export class VSCodeVimTracker {
   private handleNormalEdit(
     change: TextChangeEvent,
     preLines: string[],
-    postLines: string[],
+    postLineCount: number,
     t: number
   ): void {
     const cfg = this.getConfig();
     this.flushNav(false);
 
     if (change.text === "" && change.rangeLength > 0) {
-      const info = classifyNormalDeletion(change, preLines, postLines);
+      const info = classifyNormalDeletion(change, preLines, postLineCount);
       const row = change.rangeStart.line + 1;
       const col = change.rangeStart.character + 1;
 
@@ -1664,7 +1805,7 @@ export class VSCodeVimTracker {
       }
     }
 
-    if (preLines.length - postLines.length === 1 && change.rangeEnd.line === change.rangeStart.line + 1) {
+    if (preLines.length - postLineCount === 1 && change.rangeEnd.line === change.rangeStart.line + 1) {
       this.praise("edit_join_lines");
       return;
     }

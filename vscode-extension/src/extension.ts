@@ -142,6 +142,12 @@ export function activate(context: vscode.ExtensionContext): void {
     return true;
   };
 
+  const isDocumentDisabled = (doc: vscode.TextDocument): boolean => {
+    return doc.uri.scheme === "output" || !!config.disabledLanguages[doc.languageId];
+  };
+
+  const syncedDocVersions = new Map<string, number>();
+
   const statsPath = path.join(context.globalStorageUri.fsPath, "stats.json");
   const mastery = new MasteryStore(statsPath, () => config);
   mastery.load();
@@ -163,6 +169,7 @@ export function activate(context: vscode.ExtensionContext): void {
       .getConfiguration("vimcoach")
       .update(key, value, vscode.ConfigurationTarget.Global);
     config = readConfig();
+    syncEditor(vscode.window.activeTextEditor);
     refreshUI();
   };
 
@@ -256,13 +263,23 @@ export function activate(context: vscode.ExtensionContext): void {
   tracker.setCursorStyleConfig(readVSCodeVimCursorStyles());
   activeTracker = tracker;
 
+  const ensureDocumentLines = (doc: vscode.TextDocument): string[] | undefined => {
+    const docId = doc.uri.toString();
+    if (tracker.hasDocument(docId) && syncedDocVersions.get(docId) === doc.version) {
+      return undefined;
+    }
+    const lines = extractLines(doc);
+    syncedDocVersions.set(docId, doc.version);
+    return lines;
+  };
+
   const syncEditor = (editor: vscode.TextEditor | undefined): void => {
-    if (!editor || editor.document.uri.scheme === "output") {
+    if (!editor || !shouldTrack() || isDocumentDisabled(editor.document)) {
       return;
     }
     tracker.setActiveDocument(
       editor.document.uri.toString(),
-      extractLines(editor.document),
+      ensureDocumentLines(editor.document),
       toSelectionLike(editor.selection),
       editor.options.cursorStyle as number | undefined
     );
@@ -275,7 +292,10 @@ export function activate(context: vscode.ExtensionContext): void {
   const vimExt = vscode.extensions.getExtension(VSCODE_VIM_EXTENSION_ID);
   if (vimExt && !vimExt.isActive) {
     void Promise.resolve(vimExt.activate()).then(
-      () => refreshUI(),
+      () => {
+        syncEditor(vscode.window.activeTextEditor);
+        refreshUI();
+      },
       () => refreshUI()
     );
   } else if (
@@ -309,7 +329,7 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       const editor = event.textEditor;
-      if (editor !== vscode.window.activeTextEditor || editor.document.uri.scheme === "output") {
+      if (editor !== vscode.window.activeTextEditor || isDocumentDisabled(editor.document)) {
         return;
       }
       const { top, bot } = getVisibleBounds(editor);
@@ -318,7 +338,7 @@ export function activate(context: vscode.ExtensionContext): void {
         languageId: editor.document.languageId,
         cursorStyle: event.options.cursorStyle as number | undefined,
         selection: toSelectionLike(editor.selection),
-        lines: extractLines(editor.document),
+        lines: ensureDocumentLines(editor.document),
         visibleTopRow: top,
         visibleBotRow: bot,
       });
@@ -329,7 +349,7 @@ export function activate(context: vscode.ExtensionContext): void {
         return;
       }
       const editor = event.textEditor;
-      if (editor !== vscode.window.activeTextEditor || editor.document.uri.scheme === "output") {
+      if (editor !== vscode.window.activeTextEditor || isDocumentDisabled(editor.document)) {
         return;
       }
       const { top, bot } = getVisibleBounds(editor);
@@ -339,21 +359,22 @@ export function activate(context: vscode.ExtensionContext): void {
         selection: toSelectionLike(event.selections[0] ?? editor.selection),
         isMouse: event.kind === vscode.TextEditorSelectionChangeKind.Mouse,
         cursorStyle: editor.options.cursorStyle as number | undefined,
-        lines: extractLines(editor.document),
+        lines: ensureDocumentLines(editor.document),
         visibleTopRow: top,
         visibleBotRow: bot,
       });
     }),
 
     vscode.workspace.onDidChangeTextDocument((event) => {
-      if (!shouldTrack()) {
-        return;
-      }
-      const editor = vscode.window.activeTextEditor;
-      if (!editor || editor.document !== event.document || event.document.uri.scheme === "output") {
-        return;
-      }
       if (event.contentChanges.length === 0) {
+        return;
+      }
+      const doc = event.document;
+      const docId = doc.uri.toString();
+      const editor = vscode.window.activeTextEditor;
+      if (!shouldTrack() || !editor || editor.document !== doc || isDocumentDisabled(doc)) {
+        tracker.closeDocument(docId);
+        syncedDocVersions.delete(docId);
         return;
       }
       const reason =
@@ -363,9 +384,10 @@ export function activate(context: vscode.ExtensionContext): void {
             ? "redo"
             : "other";
       const { top, bot } = getVisibleBounds(editor);
+      const hadDoc = tracker.hasDocument(docId) && syncedDocVersions.get(docId) !== undefined;
       tracker.onDocumentChanged({
-        docId: event.document.uri.toString(),
-        languageId: event.document.languageId,
+        docId,
+        languageId: doc.languageId,
         changes: event.contentChanges.map((c) => ({
           rangeStart: { line: c.range.start.line, character: c.range.start.character },
           rangeEnd: { line: c.range.end.line, character: c.range.end.character },
@@ -373,7 +395,8 @@ export function activate(context: vscode.ExtensionContext): void {
           text: c.text,
         })),
         reason,
-        postLines: extractLines(event.document),
+        postLines: hadDoc ? undefined : extractLines(doc),
+        postLineCount: doc.lineCount,
         cursor: {
           line: editor.selection.active.line,
           character: editor.selection.active.character,
@@ -381,11 +404,22 @@ export function activate(context: vscode.ExtensionContext): void {
         visibleTopRow: top,
         visibleBotRow: bot,
       });
+      if (tracker.getDocumentLineCount(docId) !== doc.lineCount) {
+        tracker.syncDocumentLines(docId, extractLines(doc));
+      }
+      syncedDocVersions.set(docId, doc.version);
+    }),
+
+    vscode.workspace.onDidCloseTextDocument((doc) => {
+      const docId = doc.uri.toString();
+      tracker.closeDocument(docId);
+      syncedDocVersions.delete(docId);
     }),
 
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration("vimcoach")) {
         config = readConfig();
+        syncEditor(vscode.window.activeTextEditor);
         refreshUI();
       }
       if (event.affectsConfiguration("vim.cursorStylePerMode")) {
@@ -397,10 +431,14 @@ export function activate(context: vscode.ExtensionContext): void {
       const ext = vscode.extensions.getExtension(VSCODE_VIM_EXTENSION_ID);
       if (ext && !ext.isActive) {
         void Promise.resolve(ext.activate()).then(
-          () => refreshUI(),
+          () => {
+            syncEditor(vscode.window.activeTextEditor);
+            refreshUI();
+          },
           () => refreshUI()
         );
       } else {
+        syncEditor(vscode.window.activeTextEditor);
         refreshUI();
       }
     }),
@@ -461,6 +499,7 @@ export function activate(context: vscode.ExtensionContext): void {
     hud,
     {
       dispose() {
+        syncedDocVersions.clear();
         tracker.dispose();
         mastery.dispose();
       },

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.4 (2026-12-12)
+
+- Patch cached document lines incrementally on text edits instead of re-reading and copying the entire file on every keystroke and cursor move.
+- Slice navigation analysis context lazily around the moved line range and stop copying full line arrays per step.
+- Evict cached document state when files close or change in the background, and short-circuit disabled languages before scanning lines.
+
 ## 0.1.3 (2026-11-30)
 
 - Run as a local UI extension (`extensionKind: ["ui"]`) so `VSCodeVim` is detected in WSL, SSH, and other remote workspaces.
